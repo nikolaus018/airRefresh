@@ -24,6 +24,7 @@ flowchart LR
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Signing in](#signing-in)
 - [How a refresh works](#how-a-refresh-works)
 - [Automatic refresh](#automatic-refresh)
 - [Using the app](#using-the-app)
@@ -68,7 +69,8 @@ profile expires.
 
 - macOS 14 or later
 - Xcode 16 or later (developed with Xcode 26)
-- Your Apple ID signed in under **Xcode ▸ Settings ▸ Accounts**
+- Your Apple ID signed in under **AirRefresh ▸ Settings ▸ Apple ID**
+  (recommended), or under **Xcode ▸ Settings ▸ Accounts**
 - For projects: a team picked under *Signing & Capabilities* in each project
 - An iPhone that is paired with the Mac, unlocked, and has **Developer Mode** on
 
@@ -123,6 +125,25 @@ across many places.
    signature lasts.
 
 From then on, AirRefresh refreshes that slot by itself before it expires.
+
+## Signing in
+
+Xcode's own Apple ID session for a free account lapses every week or two, and
+then every build fails with "No Accounts" until you sign in to Xcode again. To
+avoid that, sign in once under **Settings ▸ Apple ID**:
+
+1. Enter the Apple ID your apps are signed with, and its password.
+2. Enter the two-factor code Apple sends to your devices (only the first time on
+   this Mac).
+
+AirRefresh keeps the password in your login keychain and signs in again by itself
+whenever its developer token runs out, the same way Xcode signs in. It then gets
+profiles straight from Apple's developer portal and builds without
+`-allowProvisioningUpdates`, so Xcode's account is never consulted. Without an
+Apple ID here, AirRefresh falls back to Xcode's account as before.
+
+If Apple ever asks for a new two-factor code (after a password change, for
+example), the card says so and **Settings ▸ Apple ID** asks for it.
 
 ## How a refresh works
 
@@ -253,6 +274,7 @@ ones:
 | **Untrusted developer** on the iPhone | Settings ▸ General ▸ VPN & Device Management, then trust your certificate. |
 | "Unable to find a device matching…" / device not found | Wake and unlock the iPhone, make sure it's on the same Wi-Fi, and click **Scan Again**. |
 | `application-identifier` mismatch | This bundle ID was signed by a different certificate before. Delete the app from the iPhone and refresh again. |
+| "No Accounts: Add a new account in Accounts settings" | Xcode's sign-in lapsed. Sign in under **Settings ▸ Apple ID** and it won't happen again. |
 | "requires a development team" | Open the project in Xcode once and pick your team under Signing & Capabilities. |
 | "scheme is not currently configured" | The scheme isn't shared. Xcode ▸ Product ▸ Scheme ▸ Manage Schemes, tick **Shared**. |
 | "cannot be registered to your development team" | Another developer owns that bundle ID. Enter your own in the `.ipa`'s **Bundle ID** field. |
@@ -272,9 +294,12 @@ If none of these fit, copy the log (**Log ▸ Copy Log**) and
 | `~/Library/Application Support/AirRefresh/IPA/` | Unpacked `.ipa`s and the helper project, rebuilt on every run. |
 | Your projects and `.ipa` files | Read only; never changed. |
 
-AirRefresh has no servers, analytics or network code of its own. The only
-network traffic is what `xcodebuild` sends to Apple to get profiles, and what
-`devicectl` sends to reach your iPhone.
+AirRefresh has no servers or analytics. It talks only to Apple: to
+`gsa.apple.com` to sign in, and to `developerservices2.apple.com` to register
+your iPhone and download profiles, both only when an Apple ID is signed in under
+Settings. Your Apple ID password is stored in the login keychain as
+"AirRefresh — Apple ID". Otherwise the only traffic is what `xcodebuild` and
+`devicectl` send.
 
 ## Development
 
@@ -284,7 +309,7 @@ xcodebuild test -project AirRefresh.xcodeproj -scheme AirRefresh -destination 'p
 swift Tools/GenerateAppIcon.swift   # redraws the app icon
 ```
 
-**126 tests, and none of them need a network connection, an Apple ID or an
+**147 tests, and none of them need a network connection, an Apple ID or an
 iPhone.** They cover:
 
 - which profiles a signing reset moves, and the moving itself (including
@@ -326,6 +351,11 @@ the app and publishes it as a GitHub release.
 | `AirRefresh/MenuBarView.swift` | Menu bar menu |
 | `AirRefresh/SettingsView.swift` | Settings window |
 | `AirRefresh/LogView.swift` | Log view that follows new output |
+| `AirRefresh/AppleID/GrandSlam.swift`, `SRP.swift`, `BigUInt.swift` | Apple ID sign-in, two-factor and the Xcode developer token |
+| `AirRefresh/AppleID/Anisette.swift` | This Mac's machine-identity headers, from AOSKit and AuthKit |
+| `AirRefresh/AppleID/DeveloperServices.swift` | Developer-portal calls: teams, devices, App IDs, certificates, profiles |
+| `AirRefresh/AppleID/ManagedSigning.swift` | Gets and installs profiles for a run; makes a certificate if needed |
+| `AirRefresh/AppleID/AppleAccount.swift` | Sign-in state, keychain storage, silent renewal |
 | `Tools/GenerateAppIcon.swift` | Draws the app icon in code |
 
 ### Before you change things

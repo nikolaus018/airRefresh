@@ -159,6 +159,28 @@ enum SigningReset {
         return Outcome(moved: moved, kept: kept, backup: destinationRoot)
     }
 
+    /// Puts every profile in one backup folder back into the folder it was
+    /// archived from, skipping any whose name is taken again by now.
+    static func restore(from backup: URL, into directories: [URL]? = nil, log: (String) -> Void) {
+        let fm = FileManager.default
+        var restored = 0
+        for directory in directories ?? profileDirectories {
+            let bucket = backup.appending(path: directory.lastPathComponent)
+            for profile in profileURLs(in: bucket) {
+                let destination = directory.appending(path: profile.lastPathComponent)
+                guard !fm.fileExists(atPath: destination.path) else { continue }
+                do {
+                    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try fm.moveItem(at: profile, to: destination)
+                    restored += 1
+                } catch {
+                    log("· could not restore \(profile.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
+        log(restored == 0 ? "· nothing to restore" : "· put \(restored) profile(s) back where they were")
+    }
+
     /// Undoes a partial archive, moving each profile back where it came from.
     ///
     /// Best-effort by design: this runs while another error is already on its
