@@ -63,22 +63,18 @@ struct RunEnvironment {
 
     var writeEntitlements: (IPASigning.Entitlements, URL) throws -> Void
 
-    // MARK: AirRefresh's own Apple ID
+    // MARK: Keeping Xcode's sign-in intact
 
-    /// Whether an Apple ID is signed in to AirRefresh itself. When one is,
-    /// profiles come straight from Apple and Xcode's account is never needed.
-    var managedSigningAvailable: () -> Bool
+    /// Whether the Mac is locked right now. See ``MacSession``: building while
+    /// locked is what signs Xcode out.
+    var isScreenLocked: () -> Bool
 
-    /// Signs in if need be, then makes sure device, App IDs and certificate
-    /// are in place and downloads a team profile per bundle id.
-    var fetchProfiles: (ManagedSigning.Request, @escaping @MainActor @Sendable (String) -> Void) async throws -> [ManagedSigning.Fetched]
-
-    /// Writes downloaded profiles where Xcode looks for them.
-    var installProfiles: ([ManagedSigning.Fetched]) throws -> [ProvisioningProfile]
+    /// How many Apple IDs Xcode has signed in, or `nil` if unknown.
+    var xcodeAccountCount: () -> Int?
 
     /// Moves the profiles from one signing reset back where they were. Used
-    /// when a build that depended on Xcode's account fails after the reset,
-    /// so a still-valid profile is not left stranded in the backups.
+    /// when the build that should have replaced them fails, so a profile with
+    /// days left on it is not stranded in the backups.
     var restoreProfiles: (URL) async -> [String]
 
     static let live = RunEnvironment(
@@ -124,9 +120,8 @@ struct RunEnvironment {
         readProfile: { ProfileInspector.parse($0) },
         prepareForSigning: { try IPASigning.prepareForSigning(app: $0, profile: $1, bundleID: $2) },
         writeEntitlements: { try IPASigning.writeEntitlements($0, to: $1) },
-        managedSigningAvailable: { MainActor.assumeIsolated { AppleAccount.shared.isConfigured } },
-        fetchProfiles: { try await RunEnvironment.liveFetchProfiles($0, log: $1) },
-        installProfiles: { try ManagedSigning.install($0) },
+        isScreenLocked: { MacSession.isLocked },
+        xcodeAccountCount: { XcodeAccounts.count() },
         restoreProfiles: { backup in
             await Task.detached(priority: .userInitiated) {
                 var log: [String] = []
@@ -135,24 +130,4 @@ struct RunEnvironment {
             }.value
         }
     )
-
-    private static func liveFetchProfiles(_ request: ManagedSigning.Request,
-                                          log: @escaping @MainActor @Sendable (String) -> Void) async throws -> [ManagedSigning.Fetched] {
-        let identities: @Sendable () async -> Set<String> = {
-            let output = (try? await Shell.capture("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"]))?.output ?? ""
-            return Set(IPASigning.parseIdentities(output))
-        }
-        let account = AppleAccount.shared
-        do {
-            return try await ManagedSigning.fetchProfiles(request, services: try await account.developerServices(),
-                                                          localIdentities: identities, log: log)
-        } catch AppleIDError.notSignedIn {
-            guard account.isConfigured else { throw AppleIDError.notSignedIn }
-            // The portal turned the cached token down. Sign in afresh once.
-            log("· Apple turned the saved session down — signing in again")
-            account.invalidateToken()
-            return try await ManagedSigning.fetchProfiles(request, services: try await account.developerServices(),
-                                                          localIdentities: identities, log: log)
-        }
-    }
 }

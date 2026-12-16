@@ -2,36 +2,26 @@
 
 ## 1.1 — 2026-12-16
 
-### Added
-
-- **AirRefresh signs in to your Apple ID itself, so Xcode's sign-in no longer
-  matters.** Xcode keeps a free account's session in a keychain token that
-  lapses or disappears every week or two. Once it is gone, every build fails
-  with *"No Accounts: Add a new account in Accounts settings"* and *"No profiles
-  for '…' were found"*, and nothing refreshes until someone signs in to Xcode
-  again by hand. Under **Settings ▸ Apple ID** you now sign in once (with a
-  two-factor code the first time). AirRefresh keeps the password in your login
-  keychain and uses Apple's own sign-in (GrandSlam/SRP, with this Mac's real
-  machine identity from AOSKit/AuthKit) to get an Xcode developer token
-  whenever it needs one. With that token it registers the iPhone, makes sure the
-  App ID and a development certificate exist, and downloads the team
-  provisioning profile straight from the developer portal. The build then runs
-  **without `-allowProvisioningUpdates`**, so `xcodebuild` never asks for an
-  account. `.ipa` slots download their profile directly too, instead of
-  building a helper project.
-- App extensions in a project each get their own profile.
-- If the team has no development certificate whose private key is on this Mac,
-  AirRefresh creates one (key in the login keychain, CSR to Apple).
-
 ### Fixed
 
+- **AirRefresh signed you out of Xcode about once a week.** An automatic refresh
+  could run while the Mac was locked (lid closed, or you were away). On a locked
+  Mac, Xcode cannot read its Apple ID credentials from the keychain, and
+  `xcodebuild -allowProvisioningUpdates` responds by **removing the account from
+  Xcode** ("Invalid credentials in keychain … missing Xcode-Username"). Every
+  build after that failed with *"No Accounts: Add a new account in Accounts
+  settings"* until you signed in again by hand. AirRefresh now never builds on a
+  locked Mac. The scheduler waits for an unlock, even on the profile's last day,
+  and starts as soon as you unlock. A run that finds the Mac locked, or locked
+  part-way, stops before building and counts as postponed, not as a failure.
 - **A failed refresh took away a profile that still worked.** The signing reset
-  moved the app's profile aside *before* the build. When the build then failed,
-  for example on "No Accounts", the app was left without the profile it was
-  still running on, days before it expired. With an Apple ID signed in to
-  AirRefresh, profiles are now downloaded first and only then archived. On the
-  Xcode path, the moved profiles are put back when the build fails.
-- "No Accounts" now gets a hint that points to Settings ▸ Apple ID.
+  moved the app's profile aside before the build. When the build then failed,
+  the app lost a profile that had days left. Profiles moved by a run are now put
+  back whenever that run ends without building replacements.
+- **A refresh with Xcode signed out now changes nothing.** If Xcode has no Apple
+  ID, the run stops before the signing reset and says so, instead of moving
+  profiles and then failing.
+- "No Accounts" now gets a hint saying how to sign back in.
 
 ## 1.0 — 2026-11-15
 

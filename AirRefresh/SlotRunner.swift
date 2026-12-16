@@ -22,6 +22,9 @@ final class SlotRunner: Identifiable {
     private var watchdog: Task<Void, Never>?
     private var timedOut = false
     private var stoppedByUser = false
+    /// The backup a signing reset made in this run, until a build has minted
+    /// replacements. If the run ends before that, the profiles go back.
+    private var pendingRestore: URL?
 
     /// Which run currently owns this runner's state.
     ///
@@ -184,6 +187,9 @@ final class SlotRunner: Identifiable {
                  + " (\(trigger == .automatic ? "automatic" : "manual"))")
 
         do {
+            // Never touch signing on a locked Mac: Xcode cannot read its own
+            // credentials then, and "fixes" that by signing itself out.
+            try ensureUnlocked()
             let product = slot.isIPA
                 ? try await resignIPA(slot: slot, learnedBundleID: &learnedBundleID)
                 : try await buildProject(slot: slot, learnedBundleID: &learnedBundleID)
@@ -222,8 +228,17 @@ final class SlotRunner: Identifiable {
             finish(.succeeded, learnedBundleID)
 
         } catch is CancellationError {
+            await restoreIfNeeded()
             finishAsStopped(learnedBundleID)
+        } catch is MacIsLocked {
+            await restoreIfNeeded()
+            guard !isStale else { return }
+            log(.info, "Postponed: the Mac is locked. Building now would sign Xcode out of your Apple ID, "
+                     + "so this waits until you unlock it.")
+            phase = .cancelled
+            finish(.stopped, learnedBundleID)
         } catch let error as ShellError {
+            await restoreIfNeeded()
             if case .failed(_, let code) = error, code == 128 + 15 {
                 finishAsStopped(learnedBundleID)
                 return
@@ -231,6 +246,7 @@ final class SlotRunner: Identifiable {
             fail(error.localizedDescription)
             finish(.failed, learnedBundleID)
         } catch {
+            await restoreIfNeeded()
             fail(error.localizedDescription)
             finish(.failed, learnedBundleID)
         }
@@ -257,60 +273,26 @@ final class SlotRunner: Identifiable {
         }
 
         try Task.checkCancellation()
-
-        // With an Apple ID signed in to AirRefresh, profiles come straight
-        // from Apple and the build never asks Xcode for an account — which is
-        // what used to break every week or so with "No Accounts".
-        let managed = env.managedSigningAvailable()
-        var step = 2
-        var resetBackup: URL?
-        if managed {
-            guard let settings else {
-                throw PipelineError("Could not read the project's build settings, which AirRefresh needs to fetch "
-                                    + "its profiles. Wake and unlock the iPhone, then try again.")
-            }
-            let bundleIDs = [settings.bundleID] + settings.extensionBundleIDs
-            // Download first, archive after: a failed download must not cost
-            // the app the profile it is still running on.
-            let fetched = try await fetchFromApple(slot: slot, teamID: settings.teamID, bundleIDs: bundleIDs, step: step)
-            step += 1
-            try Task.checkCancellation()
-            for bundleID in bundleIDs {
-                try await resetSigning(slot: slot, bundleID: bundleID, step: step, quiet: bundleID != bundleIDs[0])
-            }
-            step += 1
-            try installFetched(fetched)
-        } else {
-            resetBackup = try await resetSigning(slot: slot, bundleID: learnedBundleID, step: step)
-            step += 1
-        }
+        try requireXcodeAccount()
+        try await resetSigning(slot: slot, bundleID: learnedBundleID, step: 2)
         try Task.checkCancellation()
-        if slot.cleanBuild { try await cleanIfAsked(slot: slot, step: step); step += 1 }
+        try await cleanIfAsked(slot: slot, step: 3)
         try Task.checkCancellation()
+        try ensureUnlocked()
 
         setPhase(.building)
-        log(.info, "Step \(step) · Building" + (managed ? " with the profile from Apple" : ""))
-        var arguments = [
+        log(.info, "Step 4 · Building")
+        try await run("/usr/bin/xcrun", [
             "xcodebuild",
             slot.containerFlag, slot.projectPath,
             "-scheme", slot.scheme,
             "-configuration", slot.configuration,
             "-destination", "id=\(slot.deviceUDID)",
             "-derivedDataPath", derivedData.path,
-        ]
-        if !managed { arguments.append("-allowProvisioningUpdates") }
-        arguments.append("build")
-        do {
-            try await run("/usr/bin/xcrun", arguments, failureMessage: "Build failed")
-        } catch let error as ShellError {
-            // Xcode could not mint a new profile, so the reset only took away
-            // the one the app is running on. Put it back.
-            if let resetBackup, !isStale {
-                log(.info, "· putting back the profiles moved aside before the build")
-                for line in await env.restoreProfiles(resetBackup) { log(.output, line) }
-            }
-            throw error
-        }
+            "-allowProvisioningUpdates",
+            "build"
+        ], failureMessage: "Build failed")
+        pendingRestore = nil
 
         try Task.checkCancellation()
 
@@ -350,52 +332,38 @@ final class SlotRunner: Identifiable {
                  + (bundleID == sourceID ? "" : " — signing as \(bundleID)"))
 
         try Task.checkCancellation()
+        try requireXcodeAccount()
+        try await resetSigning(slot: slot, bundleID: bundleID, step: 2)
+        try Task.checkCancellation()
+        try await cleanIfAsked(slot: slot, step: 3)
+        try Task.checkCancellation()
 
-        let profileURL: URL
-        let profile: ProvisioningProfile
-        if env.managedSigningAvailable() {
-            // Straight from Apple with AirRefresh's own sign-in: no helper
-            // build, and no Xcode account.
-            let fetched = try await fetchFromApple(slot: slot, teamID: slot.teamID, bundleIDs: [bundleID], step: 2)
-            try Task.checkCancellation()
-            try await resetSigning(slot: slot, bundleID: bundleID, step: 3)
-            guard let installed = try env.installProfiles(fetched).first, installed.covers(bundleID: bundleID) else {
-                throw PipelineError("Apple sent no usable provisioning profile for \(bundleID).")
-            }
-            profile = installed
-            profileURL = installed.url
-        } else {
-            try await resetSigning(slot: slot, bundleID: bundleID, step: 2)
-            try Task.checkCancellation()
-            try await cleanIfAsked(slot: slot, step: 3)
-            try Task.checkCancellation()
+        // Xcode only hands a free account a profile as a side effect of
+        // building something. So build something: a one-file app with this
+        // bundle id, whose only purpose is the profile it leaves embedded.
+        try ensureUnlocked()
+        setPhase(.fetchingProfile)
+        log(.info, "Step 4 · Getting a fresh profile from Xcode")
+        let stub = try env.writeStubProject(IPASigning.StubProject(
+            directory: work.appending(path: "Helper"), bundleID: bundleID, teamID: slot.teamID))
+        try await run("/usr/bin/xcrun", [
+            "xcodebuild",
+            "-project", stub.path,
+            "-scheme", IPASigning.stubName,
+            "-configuration", "Debug",
+            "-destination", "id=\(slot.deviceUDID)",
+            "-derivedDataPath", derivedData.path,
+            "-allowProvisioningUpdates",
+            "build"
+        ], failureMessage: "Could not get a provisioning profile")
+        pendingRestore = nil
 
-            // Xcode only hands a free account a profile as a side effect of
-            // building something. So build something: a one-file app with this
-            // bundle id, whose only purpose is the profile it leaves embedded.
-            setPhase(.fetchingProfile)
-            log(.info, "Step 4 · Getting a fresh profile from Xcode")
-            let stub = try env.writeStubProject(IPASigning.StubProject(
-                directory: work.appending(path: "Helper"), bundleID: bundleID, teamID: slot.teamID))
-            try await run("/usr/bin/xcrun", [
-                "xcodebuild",
-                "-project", stub.path,
-                "-scheme", IPASigning.stubName,
-                "-configuration", "Debug",
-                "-destination", "id=\(slot.deviceUDID)",
-                "-derivedDataPath", derivedData.path,
-                "-allowProvisioningUpdates",
-                "build"
-            ], failureMessage: "Could not get a provisioning profile")
+        try Task.checkCancellation()
 
-            try Task.checkCancellation()
-
-            profileURL = Self.productsDirectory(derivedData: derivedData, configuration: "Debug")
-                .appending(path: "\(IPASigning.stubName).app/embedded.mobileprovision")
-            guard let embedded = env.readProfile(profileURL), embedded.covers(bundleID: bundleID) else {
-                throw PipelineError("Xcode finished, but left no provisioning profile for \(bundleID).")
-            }
-            profile = embedded
+        let profileURL = Self.productsDirectory(derivedData: derivedData, configuration: "Debug")
+            .appending(path: "\(IPASigning.stubName).app/embedded.mobileprovision")
+        guard let profile = env.readProfile(profileURL), profile.covers(bundleID: bundleID) else {
+            throw PipelineError("Xcode finished, but left no provisioning profile for \(bundleID).")
         }
         log(.info, "· \(profile.name), valid until "
                  + profile.expirationDate.formatted(date: .abbreviated, time: .shortened))
@@ -442,40 +410,13 @@ final class SlotRunner: Identifiable {
 
     // MARK: Shared steps
 
-    /// Step "fetch from Apple": AirRefresh's own sign-in, device, App IDs,
-    /// certificate and profile download. Nothing on disk changes yet.
-    private func fetchFromApple(slot: ProjectSlot, teamID: String, bundleIDs: [String],
-                                step: Int) async throws -> [ManagedSigning.Fetched] {
-        setPhase(.fetchingProfile)
-        log(.info, "Step \(step) · Getting fresh profiles from Apple")
-        let request = ManagedSigning.Request(teamID: teamID, bundleIDs: bundleIDs,
-                                             deviceUDID: slot.deviceUDID, deviceName: slot.deviceName)
-        do {
-            return try await env.fetchProfiles(request) { [weak self] line in self?.log(.output, line) }
-        } catch let error as AppleIDError {
-            if !isStale {
-                hints = ["Open AirRefresh ▸ Settings ▸ Apple ID and sign in again. Xcode itself is not involved."]
-                log(.info, "💡 \(hints[0])")
-            }
-            throw error
-        }
-    }
-
-    private func installFetched(_ fetched: [ManagedSigning.Fetched]) throws {
-        for profile in try env.installProfiles(fetched) {
-            log(.info, "· installed \(profile.name), valid until "
-                     + profile.expirationDate.formatted(date: .abbreviated, time: .shortened))
-        }
-    }
-
-    @discardableResult
-    private func resetSigning(slot: ProjectSlot, bundleID: String, step: Int, quiet: Bool = false) async throws -> URL? {
+    private func resetSigning(slot: ProjectSlot, bundleID: String, step: Int) async throws {
         guard slot.resetSigning else {
-            if !quiet { log(.info, "Step \(step) · Signing reset skipped") }
-            return nil
+            log(.info, "Step \(step) · Signing reset skipped")
+            return
         }
         setPhase(.resettingSigning)
-        if !quiet { log(.info, "Step \(step) · Resetting signing") }
+        log(.info, "Step \(step) · Resetting signing")
         let scope: SigningReset.Scope
         if bundleID.isEmpty {
             scope = .everything
@@ -485,10 +426,39 @@ final class SlotRunner: Identifiable {
         }
         let (outcome, archiveLog) = try await env.archiveProfiles(scope)
         for line in archiveLog { log(.output, line) }
+        if !isStale { pendingRestore = outcome.backup }
         log(.info, outcome.moved == 0
             ? "· nothing needed clearing"
             : "· cleared \(outcome.moved) profile(s), left \(outcome.kept) alone")
-        return outcome.backup
+    }
+
+    /// Thrown when the Mac is locked. Not a failure: nothing is wrong with
+    /// the slot, it just has to wait.
+    struct MacIsLocked: Error {}
+
+    private func ensureUnlocked() throws {
+        if env.isScreenLocked() { throw MacIsLocked() }
+    }
+
+    /// A build that has to mint a profile needs an Apple ID in Xcode. Without
+    /// one it can only fail — and the signing reset before it would have
+    /// taken away the profile the app is still running on. Check first.
+    private func requireXcodeAccount() throws {
+        guard env.xcodeAccountCount() == 0 else { return }
+        if !isStale {
+            hints = ["Xcode ▸ Settings ▸ Accounts: sign in with your Apple ID. "
+                     + "AirRefresh no longer builds while the Mac is locked, which is what signed Xcode out."]
+            log(.info, "💡 \(hints[0])")
+        }
+        throw PipelineError("Xcode has no Apple ID signed in, so it cannot make a new profile. Nothing was changed.")
+    }
+
+    /// Puts back what this run's reset moved, if no build replaced it.
+    private func restoreIfNeeded() async {
+        guard let backup = pendingRestore, !isStale else { return }
+        pendingRestore = nil
+        log(.info, "· putting back the profiles moved aside earlier in this run")
+        for line in await env.restoreProfiles(backup) { log(.output, line) }
     }
 
     private func cleanIfAsked(slot: ProjectSlot, step: Int) async throws {
@@ -554,10 +524,6 @@ final class SlotRunner: Identifiable {
     nonisolated struct ResolvedSettings: Equatable {
         var bundleID: String
         var appURL: URL
-        /// `DEVELOPMENT_TEAM` of the app target; empty when unset.
-        var teamID: String = ""
-        /// App extensions built alongside, each of which needs its own profile.
-        var extensionBundleIDs: [String] = []
     }
 
     private func readBuildSettings(slot: ProjectSlot, derivedData: URL) async -> ResolvedSettings? {
@@ -587,27 +553,18 @@ final class SlotRunner: Identifiable {
               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         else { return nil }
 
-        var app: ResolvedSettings?
-        var extensions: [String] = []
         for entry in entries {
             guard let build = entry["buildSettings"] as? [String: Any],
+                  let directory = build["TARGET_BUILD_DIR"] as? String,
                   let productName = build["FULL_PRODUCT_NAME"] as? String,
+                  productName.hasSuffix(".app"),
                   let bundleID = build["PRODUCT_BUNDLE_IDENTIFIER"] as? String,
                   !bundleID.isEmpty
             else { continue }
-            if productName.hasSuffix(".appex") {
-                if !extensions.contains(bundleID) { extensions.append(bundleID) }
-                continue
-            }
-            guard app == nil, productName.hasSuffix(".app"),
-                  let directory = build["TARGET_BUILD_DIR"] as? String
-            else { continue }
-            app = ResolvedSettings(bundleID: bundleID,
-                                   appURL: URL(fileURLWithPath: directory).appending(path: productName),
-                                   teamID: build["DEVELOPMENT_TEAM"] as? String ?? "")
+            return ResolvedSettings(bundleID: bundleID,
+                                    appURL: URL(fileURLWithPath: directory).appending(path: productName))
         }
-        app?.extensionBundleIDs = extensions
-        return app
+        return nil
     }
 
     /// Where the freshly built app actually landed. Prefers what the build
@@ -639,6 +596,7 @@ final class SlotRunner: Identifiable {
         pending.removeAll()
         lines.removeAll()
         hints.removeAll()
+        pendingRestore = nil
         startedAt = Date()
         phase = .preparing
         activeRun = UUID()
@@ -706,9 +664,9 @@ enum Hints {
             hints.append("Open the project in Xcode once, go to Signing & Capabilities, and pick your Apple ID team.")
         }
         if text.contains("unable to log in with account") || text.contains("your session has expired")
-            || text.contains("no accounts: add a new account") || text.contains("no account for team") {
-            hints.append("Xcode's Apple ID session is gone. Sign in under AirRefresh ▸ Settings ▸ Apple ID instead: "
-                         + "AirRefresh then fetches profiles itself and Xcode's sign-in no longer matters.")
+            || text.contains("no accounts: add a new account") {
+            hints.append("Xcode is signed out of your Apple ID: Xcode ▸ Settings ▸ Accounts, then sign in again. "
+                         + "(Earlier versions of AirRefresh caused this by building while the Mac was locked.)")
         }
         if text.contains("maximum number of apps for free development profiles") {
             hints.append("A free Apple ID allows 3 apps at a time — delete one of the older dev builds from the iPhone.")

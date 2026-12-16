@@ -20,12 +20,7 @@ final class FakePipeline {
     private(set) var stubProjects: [IPASigning.StubProject] = []
     private(set) var preparedApps: [(app: URL, profile: URL, bundleID: String)] = []
     private(set) var entitlementsWritten: [IPASigning.Entitlements] = []
-    private(set) var profileRequests: [ManagedSigning.Request] = []
-    private(set) var installedProfiles: [[ManagedSigning.Fetched]] = []
     private(set) var restoredBackups: [URL] = []
-    /// Every step in order, including the ones that are not commands — so a
-    /// test can check that profiles are fetched before anything is archived.
-    private(set) var events: [String] = []
 
     // MARK: - What it gets back
 
@@ -65,10 +60,11 @@ final class FakePipeline {
         looksEncrypted: false)
     var prepareError: Error?
 
-    // AirRefresh's own Apple ID
-    var managed = false
-    var fetchError: Error?
-    var installedProfile: ProvisioningProfile = FakePipeline.freshProfile(bundleID: "com.example.Notes")
+    /// The Mac's lock state, checked before each step that needs Xcode's account.
+    var screenLocked = false
+    /// Locks the Mac when a command of this kind runs, to test a lock mid-run.
+    var locksDuring: Kind?
+    var xcodeAccounts: Int? = 1
 
     /// Which step a command belongs to. Keyed on the arguments rather than the
     /// whole string so a test can say "make the install fail" without repeating
@@ -104,7 +100,7 @@ final class FakePipeline {
                 guard let self else { return AsyncThrowingStream { $0.finish() } }
                 self.commands.append([tool] + arguments)
                 let kind = Self.kind(of: arguments)
-                self.events.append("\(kind)")
+                if kind == self.locksDuring { self.screenLocked = true }
                 let lines = self.output[kind] ?? []
                 let code = self.exitCodes[kind] ?? 0
                 let hangs = self.hangs.contains(kind)
@@ -120,13 +116,13 @@ final class FakePipeline {
             capture: { [weak self] tool, arguments in
                 guard let self else { return (0, "") }
                 self.commands.append([tool] + arguments)
+                if Self.kind(of: arguments) == self.locksDuring { self.screenLocked = true }
                 if Self.kind(of: arguments) == .identities { return (0, self.identitiesOutput) }
                 return (self.buildSettingsExitCode, self.buildSettingsJSON ?? "")
             },
             archiveProfiles: { [weak self] scope in
                 guard let self else { return (SigningReset.Outcome(moved: 0, kept: 0, backup: nil), []) }
                 self.archiveScopes.append(scope)
-                self.events.append("archive")
                 if let error = self.archiveError { throw error }
                 return (self.archiveOutcome, ["· scope: \(scope.summary)"])
             },
@@ -168,24 +164,10 @@ final class FakePipeline {
             writeEntitlements: { [weak self] entitlements, _ in
                 self?.entitlementsWritten.append(entitlements)
             },
-            managedSigningAvailable: { [weak self] in self?.managed ?? false },
-            fetchProfiles: { [weak self] request, log in
-                guard let self else { return [] }
-                self.profileRequests.append(request)
-                self.events.append("fetch")
-                if let error = self.fetchError { throw error }
-                log("· downloaded profile")
-                return request.bundleIDs.map { ManagedSigning.Fetched(bundleID: $0, data: Data($0.utf8)) }
-            },
-            installProfiles: { [weak self] fetched in
-                guard let self else { return [] }
-                self.installedProfiles.append(fetched)
-                self.events.append("install")
-                return fetched.map { _ in self.installedProfile }
-            },
+            isScreenLocked: { [weak self] in self?.screenLocked ?? false },
+            xcodeAccountCount: { [weak self] in self?.xcodeAccounts },
             restoreProfiles: { [weak self] backup in
                 self?.restoredBackups.append(backup)
-                self?.events.append("restore")
                 return ["· put 2 profile(s) back where they were"]
             }
         )
@@ -193,24 +175,13 @@ final class FakePipeline {
 
     // MARK: - Fixtures
 
-    static func settingsJSON(bundleID: String, appPath: String, team: String = "ABCDE12345",
-                             extensionBundleID: String? = nil) -> String {
+    static func settingsJSON(bundleID: String, appPath: String) -> String {
         let url = URL(fileURLWithPath: appPath)
-        let appex = extensionBundleID.map { id in
-            """
-            ,{"target":"Widget","buildSettings":{
-                "TARGET_BUILD_DIR":"\(url.path)/PlugIns",
-                "FULL_PRODUCT_NAME":"Widget.appex",
-                "DEVELOPMENT_TEAM":"\(team)",
-                "PRODUCT_BUNDLE_IDENTIFIER":"\(id)"}}
-            """
-        } ?? ""
         return """
         [{"target":"Notes","buildSettings":{
             "TARGET_BUILD_DIR":"\(url.deletingLastPathComponent().path)",
             "FULL_PRODUCT_NAME":"\(url.lastPathComponent)",
-            "DEVELOPMENT_TEAM":"\(team)",
-            "PRODUCT_BUNDLE_IDENTIFIER":"\(bundleID)"}}\(appex)]
+            "PRODUCT_BUNDLE_IDENTIFIER":"\(bundleID)"}}]
         """
     }
 

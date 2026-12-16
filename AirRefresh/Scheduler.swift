@@ -24,6 +24,8 @@ final class Scheduler {
         case signingUnknown(daysSinceLastRun: Int)
         case waitingForDevice
         case waitingForIdle
+        /// Due, but the Mac is locked. Building now would sign Xcode out.
+        case waitingForUnlock
         case backingOff(until: Date)
         case tooManyFailures
         case running
@@ -46,6 +48,7 @@ final class Scheduler {
         var lastAttemptAt: Date?
         var deviceReachable = true
         var idleSeconds: TimeInterval = .infinity
+        var screenLocked = false
         var now = Date()
     }
 
@@ -64,6 +67,7 @@ final class Scheduler {
 
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var unlockObserver: NSObjectProtocol?
     private var activity: NSObjectProtocol?
     private var deviceListRefreshedAt: Date?
     private var lastAttempt: [UUID: Date] = [:]
@@ -109,6 +113,14 @@ final class Scheduler {
             }
         }
 
+        // A refresh that was waiting for the Mac to be unlocked should start
+        // when it is, not on the next tick.
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.evaluateNow() }
+        }
+
         Task { await tickAsync() }
     }
 
@@ -118,6 +130,10 @@ final class Scheduler {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let unlockObserver {
+            DistributedNotificationCenter.default().removeObserver(unlockObserver)
+            self.unlockObserver = nil
         }
         if let activity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -214,6 +230,7 @@ final class Scheduler {
             lastAttemptAt: lastAttempt[slot.id],
             deviceReachable: state.devices.device(withIdentifier: slot.deviceIdentifier) != nil,
             idleSeconds: Self.systemIdleSeconds,
+            screenLocked: MacSession.isLocked,
             now: Date()
         )
     }
@@ -250,6 +267,12 @@ final class Scheduler {
         }
 
         guard s.deviceReachable else { return .waitingForDevice }
+
+        // Not even on the last day. On a locked Mac Xcode cannot read its own
+        // credentials, and xcodebuild answers that by removing the Apple ID
+        // from Xcode — which fails this refresh and every one after it until
+        // someone signs in by hand. A late refresh is the far smaller harm.
+        if s.screenLocked { return .waitingForUnlock }
 
         // Politeness is dropped on the last day.
         let urgent = daysLeft <= 1
@@ -318,6 +341,7 @@ final class Scheduler {
             return "No matching profile found · rebuilds \(inAbout(wait))"
         case .waitingForDevice:   return "Waiting for \(deviceName.isEmpty ? "the device" : deviceName) to come back"
         case .waitingForIdle:     return "Due — waiting for the Mac to be idle"
+        case .waitingForUnlock:   return "Due — waiting for the Mac to be unlocked"
         case .backingOff(let until): return "Retrying after \(until.formatted(date: .omitted, time: .shortened))"
         case .tooManyFailures:    return "Paused after \(rules.maxConsecutiveFailures) failures — refresh manually to resume"
         case .running:            return "Refreshing now"

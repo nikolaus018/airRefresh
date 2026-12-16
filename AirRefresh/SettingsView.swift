@@ -17,9 +17,6 @@ struct SettingsView: View {
             automatic
                 .frame(height: 560)
                 .tabItem { Label("Automatic", systemImage: "clock.arrow.2.circlepath") }
-            AppleIDSettingsView(account: AppleAccount.shared)
-                .frame(height: 420)
-                .tabItem { Label("Apple ID", systemImage: "person.crop.circle") }
         }
         .frame(width: 540)
         .task {
